@@ -33,6 +33,7 @@ private:
     void HandleSavePhrase();
     void HandleDeletePhrase();
     void HandleImportSogou();
+    void HandleEditAllPhrases();
     void HandleSettingsChanged();
 
     HWND hwnd_ = nullptr;
@@ -41,9 +42,11 @@ private:
     HFONT boldFont_ = nullptr;
 
     HWND editSearch_ = nullptr;
+    HWND btnClearSearch_ = nullptr;
     HWND listBox_ = nullptr;
     HWND btnNew_ = nullptr;
     HWND btnImport_ = nullptr;
+    HWND btnEditAll_ = nullptr;
 
     HWND editShortcut_ = nullptr;
     HWND chkPhraseEnabled_ = nullptr;

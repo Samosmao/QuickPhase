@@ -3,8 +3,10 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <gdiplus.h>
+#include <richedit.h>
 
 #include <algorithm>
+#include <fstream>
 
 #include "clipboard_win.hpp"
 
@@ -14,9 +16,11 @@ const wchar_t* kSettingsClass = L"QuickPhraseSettingsWnd";
 
 enum ControlId {
     ID_EDIT_SEARCH = 100,
+    ID_BTN_CLEAR_SEARCH = 99,
     ID_LIST = 101,
     ID_BTN_NEW,
     ID_BTN_IMPORT,
+    ID_BTN_EDIT_ALL,
     ID_EDIT_SHORTCUT,
     ID_COMBO_POS,
     ID_CHK_PHRASE_ENABLED,
@@ -253,13 +257,15 @@ void SettingsWindow::InitControls() {
 
     // Left Card (x: 16..276, y: 16..512)
     mk(L"STATIC", L"Shortcuts (c,1 / c,2 / c,3...)", 0, 0, 30, 26, 230, 20, 0, true);
-    editSearch_ = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER, 0, 30, 50, 232, 26, ID_EDIT_SEARCH);
+    editSearch_ = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER, 0, 30, 50, 204, 26, ID_EDIT_SEARCH);
     SendMessageW(editSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search script (e.g. sr)..."));
+    btnClearSearch_ = mk(L"BUTTON", L"X", BS_OWNERDRAW, 0, 238, 50, 24, 26, ID_BTN_CLEAR_SEARCH, true);
     listBox_ = mk(L"LISTBOX", L"", LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL | WS_BORDER,
                   0, 30, 82, 232, 370, ID_LIST);
     SendMessageW(listBox_, LB_SETITEMHEIGHT, 0, 42);
-    btnNew_ = mk(L"BUTTON", L"+ New", BS_OWNERDRAW, 0, 30, 464, 112, 34, ID_BTN_NEW, true);
-    btnImport_ = mk(L"BUTTON", L"Import Sogou", BS_OWNERDRAW, 0, 148, 464, 114, 34, ID_BTN_IMPORT, true);
+    btnNew_ = mk(L"BUTTON", L"+ New", BS_OWNERDRAW, 0, 30, 464, 72, 34, ID_BTN_NEW, true);
+    btnImport_ = mk(L"BUTTON", L"Import", BS_OWNERDRAW, 0, 107, 464, 74, 34, ID_BTN_IMPORT, true);
+    btnEditAll_ = mk(L"BUTTON", L"Edit All", BS_OWNERDRAW, 0, 186, 464, 76, 34, ID_BTN_EDIT_ALL, true);
 
     // Right Card (x: 292..848, y: 16..512)
     int rx = 310;
@@ -359,8 +365,10 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
             if (!dis) break;
 
+            if (dis->CtlID == ID_BTN_CLEAR_SEARCH) { DrawModernButton(dis, L"✕", 0); return TRUE; }
             if (dis->CtlID == ID_BTN_NEW) { DrawModernButton(dis, L"+ New", 1); return TRUE; }
-            if (dis->CtlID == ID_BTN_IMPORT) { DrawModernButton(dis, L"Import Sogou", 0); return TRUE; }
+            if (dis->CtlID == ID_BTN_IMPORT) { DrawModernButton(dis, L"Import", 0); return TRUE; }
+            if (dis->CtlID == ID_BTN_EDIT_ALL) { DrawModernButton(dis, L"Edit All", 0); return TRUE; }
             if (dis->CtlID == ID_BTN_SAVE) { DrawModernButton(dis, L"Save Phrase", 1); return TRUE; }
             if (dis->CtlID == ID_BTN_DELETE) { DrawModernButton(dis, L"Delete", 2); return TRUE; }
             if (dis->CtlID == ID_BTN_PASTE_IMG) { DrawModernButton(dis, L"Paste Image", 0); return TRUE; }
@@ -527,10 +535,16 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                         LoadPhraseIntoForm(phrases_[idx]);
                     }
                 }
+            } else if (id == ID_BTN_CLEAR_SEARCH) {
+                SetWindowTextW(editSearch_, L"");
+                RefreshList();
+                SetFocus(editSearch_);
             } else if (id == ID_BTN_NEW) {
                 ClearFormForNew();
             } else if (id == ID_BTN_IMPORT) {
                 HandleImportSogou();
+            } else if (id == ID_BTN_EDIT_ALL) {
+                HandleEditAllPhrases();
             } else if (id == ID_BTN_PASTE_IMG) {
                 HandlePasteImage();
             } else if (id == ID_BTN_BROWSE_IMG) {
@@ -751,6 +765,8 @@ struct ImportDlgState {
     HFONT font = nullptr;
     HFONT boldFont = nullptr;
     HWND editBox = nullptr;
+    bool editAllMode = false;
+    std::wstring initialText;
     std::wstring resultText;
     bool accepted = false;
     bool done = false;
@@ -760,6 +776,7 @@ constexpr int ID_IMP_LOAD = 301;
 constexpr int ID_IMP_OK = 302;
 constexpr int ID_IMP_CANCEL = 303;
 constexpr int ID_IMP_EDIT = 304;
+constexpr int ID_IMP_EXPORT = 305;
 
 LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<ImportDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -780,13 +797,46 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(bold ? st->boldFont : st->font), TRUE);
                 return c;
             };
-            mk(L"STATIC", L"Paste Sogou lines (e.g. c,1=hello) or load a .txt / .ini file:", 0, 16, 14, 480, 22, 0, true);
-            st->editBox = mk(L"EDIT", L"c,1=hello\r\nc,2=សួស្តី!\r\nyx,1=example@gmail.com",
-                             ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_BORDER,
-                             16, 42, 508, 250, ID_IMP_EDIT);
-            mk(L"BUTTON", L"Load File (.txt / .ini)...", BS_OWNERDRAW, 16, 304, 160, 34, ID_IMP_LOAD);
-            mk(L"BUTTON", L"Cancel", BS_OWNERDRAW, 318, 304, 92, 34, ID_IMP_CANCEL);
-            mk(L"BUTTON", L"Import", BS_OWNERDRAW, 418, 304, 106, 34, ID_IMP_OK, true);
+            LoadLibraryW(L"Msftedit.dll");
+            auto setupRichEdit = [&](HWND hRe, const std::wstring& initText) {
+                SendMessageW(hRe, EM_SETTEXTMODE, TM_PLAINTEXT, 0);
+                SendMessageW(hRe, EM_EXLIMITTEXT, 0, 10 * 1024 * 1024); // 10 MB limit
+                SendMessageW(hRe, EM_SETBKGNDCOLOR, 0, RGB(15, 23, 42));
+                CHARFORMAT2W cf{};
+                cf.cbSize = sizeof(cf);
+                cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+                cf.crTextColor = RGB(248, 250, 252);
+                cf.yHeight = 200; // 10pt
+                wcscpy_s(cf.szFaceName, L"Segoe UI");
+                SendMessageW(hRe, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&cf));
+                SendMessageW(hRe, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&cf));
+                SetWindowTextW(hRe, initText.c_str());
+                SendMessageW(hRe, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&cf));
+            };
+            if (st->editAllMode) {
+                mk(L"STATIC", L"Full Script (c,1=text) — view, edit, add, or delete any script below:", 0, 16, 14, 650, 22, 0, true);
+                st->editBox = CreateWindowExW(
+                    0, MSFTEDIT_CLASS, L"",
+                    WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
+                    16, 42, 652, 378, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_IMP_EDIT)),
+                    st->hInst, nullptr);
+                setupRichEdit(st->editBox, st->initialText);
+                mk(L"BUTTON", L"Load File (.txt / .ini)...", BS_OWNERDRAW, 16, 432, 160, 34, ID_IMP_LOAD);
+                mk(L"BUTTON", L"Export .txt...", BS_OWNERDRAW, 184, 432, 120, 34, ID_IMP_EXPORT);
+                mk(L"BUTTON", L"Cancel", BS_OWNERDRAW, 456, 432, 96, 34, ID_IMP_CANCEL);
+                mk(L"BUTTON", L"Save All", BS_OWNERDRAW, 560, 432, 108, 34, ID_IMP_OK, true);
+            } else {
+                mk(L"STATIC", L"Paste Sogou lines (e.g. c,1=hello) or load a .txt / .ini file:", 0, 16, 14, 480, 22, 0, true);
+                st->editBox = CreateWindowExW(
+                    0, MSFTEDIT_CLASS, L"",
+                    WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_BORDER,
+                    16, 42, 508, 250, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_IMP_EDIT)),
+                    st->hInst, nullptr);
+                setupRichEdit(st->editBox, L"c,1=hello\r\nc,2=សួស្តី!\r\nyx,1=example@gmail.com");
+                mk(L"BUTTON", L"Load File (.txt / .ini)...", BS_OWNERDRAW, 16, 304, 160, 34, ID_IMP_LOAD);
+                mk(L"BUTTON", L"Cancel", BS_OWNERDRAW, 318, 304, 92, 34, ID_IMP_CANCEL);
+                mk(L"BUTTON", L"Import", BS_OWNERDRAW, 418, 304, 106, 34, ID_IMP_OK, true);
+            }
             return 0;
         }
         case WM_CTLCOLORSTATIC: {
@@ -805,8 +855,9 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
             if (!dis) break;
             if (dis->CtlID == ID_IMP_LOAD) { DrawModernButton(dis, L"Load File (.txt/.ini)...", 0); return TRUE; }
+            if (dis->CtlID == ID_IMP_EXPORT) { DrawModernButton(dis, L"Export .txt...", 0); return TRUE; }
             if (dis->CtlID == ID_IMP_CANCEL) { DrawModernButton(dis, L"Cancel", 0); return TRUE; }
-            if (dis->CtlID == ID_IMP_OK) { DrawModernButton(dis, L"Import", 1); return TRUE; }
+            if (dis->CtlID == ID_IMP_OK) { DrawModernButton(dis, st->editAllMode ? L"Save All" : L"Import", 1); return TRUE; }
             break;
         }
         case WM_COMMAND: {
@@ -828,8 +879,58 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         MessageBoxW(hwnd, L"Could not read the selected file.", L"Error", MB_ICONERROR);
                     }
                 }
+            } else if (id == ID_IMP_EXPORT) {
+                wchar_t fileBuf[MAX_PATH] = L"QuickPhrase_Script.txt";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFilter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+                ofn.lpstrFile = fileBuf;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrDefExt = L"txt";
+                ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                if (GetSaveFileNameW(&ofn)) {
+                    std::wstring raw = GetWindowTextStr(st->editBox);
+                    std::wstring content;
+                    content.reserve(raw.size() + 64);
+                    for (size_t i = 0; i < raw.size(); ++i) {
+                        if (raw[i] == L'\r') {
+                            content += L"\r\n";
+                            if (i + 1 < raw.size() && raw[i + 1] == L'\n') ++i;
+                        } else if (raw[i] == L'\n') {
+                            content += L"\r\n";
+                        } else {
+                            content += raw[i];
+                        }
+                    }
+                    int len = WideCharToMultiByte(CP_UTF8, 0, content.c_str(), static_cast<int>(content.size()), nullptr, 0, nullptr, nullptr);
+                    std::string utf8(len > 0 ? len : 0, '\0');
+                    if (len > 0) {
+                        WideCharToMultiByte(CP_UTF8, 0, content.c_str(), static_cast<int>(content.size()), utf8.data(), len, nullptr, nullptr);
+                    }
+                    std::ofstream out(fileBuf, std::ios::binary | std::ios::trunc);
+                    if (out.is_open()) {
+                        out.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+                        MessageBoxW(hwnd, L"Exported full script successfully!", L"Export", MB_ICONINFORMATION);
+                    } else {
+                        MessageBoxW(hwnd, L"Could not save file.", L"Error", MB_ICONERROR);
+                    }
+                }
             } else if (id == ID_IMP_OK) {
-                st->resultText = GetWindowTextStr(st->editBox);
+                std::wstring raw = GetWindowTextStr(st->editBox);
+                std::wstring norm;
+                norm.reserve(raw.size() + 64);
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    if (raw[i] == L'\r') {
+                        norm += L"\r\n";
+                        if (i + 1 < raw.size() && raw[i + 1] == L'\n') ++i;
+                    } else if (raw[i] == L'\n') {
+                        norm += L"\r\n";
+                    } else {
+                        norm += raw[i];
+                    }
+                }
+                st->resultText = std::move(norm);
                 st->accepted = true;
                 st->done = true;
                 DestroyWindow(hwnd);
@@ -907,5 +1008,125 @@ void SettingsWindow::HandleImportSogou() {
         } else {
             MessageBoxW(hwnd_, L"No valid lines found. Use format: c,1=hello", L"Import", MB_ICONINFORMATION);
         }
+    }
+}
+
+void SettingsWindow::HandleEditAllPhrases() {
+    const wchar_t* kImpClass = L"QuickPhraseImportDlg";
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ImportDlgProc;
+        wc.hInstance = hInst_;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g_cardBrush;
+        wc.lpszClassName = kImpClass;
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    std::vector<Phrase> sorted = phrases_;
+    std::sort(sorted.begin(), sorted.end(), [](const Phrase& a, const Phrase& b) {
+        return _wcsicmp(a.shortcut.c_str(), b.shortcut.c_str()) < 0;
+    });
+
+    std::wstring scriptText;
+    for (const auto& p : sorted) {
+        if (p.shortcut.empty() || p.text.empty()) continue;
+        std::wstring norm;
+        norm.reserve(p.text.size() + 8);
+        bool hasNewline = false;
+        for (size_t i = 0; i < p.text.size(); ++i) {
+            if (p.text[i] == L'\r') continue;
+            if (p.text[i] == L'\n') {
+                norm += L"\r\n";
+                hasNewline = true;
+            } else {
+                norm += p.text[i];
+            }
+        }
+        if (hasNewline) {
+            scriptText += p.shortcut + L"=\r\n" + norm + L"\r\n\r\n";
+        } else {
+            scriptText += p.shortcut + L"=" + norm + L"\r\n";
+        }
+    }
+
+    ImportDlgState st;
+    st.hInst = hInst_;
+    st.font = font_;
+    st.boldFont = boldFont_;
+    st.editAllMode = true;
+    st.initialText = std::move(scriptText);
+
+    RECT parentRc{};
+    GetWindowRect(hwnd_, &parentRc);
+    int dw = 700;
+    int dh = 520;
+    int dx = parentRc.left + ((parentRc.right - parentRc.left) - dw) / 2;
+    int dy = parentRc.top + ((parentRc.bottom - parentRc.top) - dh) / 2;
+
+    EnableWindow(hwnd_, FALSE);
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        kImpClass,
+        L"Edit Full Script (Sogou Format: c,1=text)",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        dx, dy, dw, dh,
+        hwnd_, nullptr, hInst_, &st);
+    EnableDarkTitleBar(dlg);
+    ShowWindow(dlg, SW_SHOW);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(hwnd_, TRUE);
+    SetForegroundWindow(hwnd_);
+
+    if (st.accepted) {
+        std::vector<Phrase> parsed;
+        ImportSogouText(st.resultText, parsed);
+
+        if (parsed.empty() && !phrases_.empty()) {
+            if (MessageBoxW(hwnd_, L"No scripts found in the editor. Do you really want to clear all scripts?",
+                            L"Confirm Clear", MB_YESNO | MB_ICONWARNING) != IDYES) {
+                return;
+            }
+        }
+
+        // Preserve existing IDs, enabled states, and attached images for matching shortcuts
+        for (auto& np : parsed) {
+            for (const auto& oldP : phrases_) {
+                if (_wcsicmp(oldP.shortcut.c_str(), np.shortcut.c_str()) == 0) {
+                    np.id = oldP.id;
+                    np.imageFile = oldP.imageFile;
+                    np.enabled = oldP.enabled;
+                    break;
+                }
+            }
+        }
+        // Preserve image-only phrases (no text)
+        for (const auto& oldP : phrases_) {
+            if (oldP.text.empty() && !oldP.imageFile.empty()) {
+                parsed.push_back(oldP);
+            }
+        }
+
+        phrases_ = std::move(parsed);
+        SavePhrases(phrases_);
+        HandleSettingsChanged();
+        RefreshList();
+        if (!filteredIndices_.empty()) {
+            SendMessageW(listBox_, LB_SETCURSEL, 0, 0);
+            LoadPhraseIntoForm(phrases_[filteredIndices_[0]]);
+        } else {
+            ClearFormForNew();
+        }
+        SetWindowTextW(lblStatus_, (L"Saved " + std::to_wstring(phrases_.size()) + L" phrases from Full Script!").c_str());
     }
 }
